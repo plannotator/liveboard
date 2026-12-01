@@ -28,6 +28,7 @@ export function resolveAgentFromAuthor(
   if (norm.includes("qwen")) return "qwen";
   if (norm.includes("zed")) return "zed";
   if (norm.includes("kiro")) return "kiro";
+  if (norm.includes("hermes")) return "hermes";
   if (connectedAgents && connectedAgents.length === 1) {
     return connectedAgents[0]!;
   }
@@ -208,6 +209,18 @@ export function AgentIcon({
           />
           <circle cx="10" cy="10.5" r="1" fill="currentColor" />
           <circle cx="14" cy="10.5" r="1" fill="currentColor" />
+        </svg>
+      );
+    case "hermes":
+      return (
+        <svg {...props} viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <circle cx="12" cy="12" r="8.5" stroke="currentColor" strokeWidth="1.6" />
+          <path
+            d="M8.75 7.75v8.5M15.25 7.75v8.5M8.75 12h6.5"
+            stroke="currentColor"
+            strokeWidth="1.6"
+            strokeLinecap="round"
+          />
         </svg>
       );
     default:

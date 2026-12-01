@@ -23,6 +23,7 @@ import { LIVEBOARD_MCP_TOOLS } from "../packages/server/src/mcp.ts";
 import {
   inspectLiveboardAgentConnections,
   installLiveboardMcp,
+  nodeTypeStripArgs,
 } from "../packages/server/src/mcp-install.ts";
 import { startLiveboardServer } from "../packages/server/src/server.ts";
 
@@ -498,7 +499,7 @@ try {
   // 4. Real child-process stdio transport (`node packages/server/src/cli.ts mcp`)
   const stdioTransport = new StdioClientTransport({
     command: process.execPath,
-    args: [join(root, "packages/server/src/cli.ts"), "mcp", "--server", liveboard.url],
+    args: [...nodeTypeStripArgs(), join(root, "packages/server/src/cli.ts"), "mcp", "--server", liveboard.url],
     stderr: "pipe",
   });
   const stdioClient = new Client({ name: "liveboard-test-stdio", version: "1.0.0" });
@@ -525,6 +526,7 @@ try {
     mkdirSync(join(fakeHome, ".config", "opencode"), { recursive: true });
     mkdirSync(join(fakeHome, ".pi", "agent"), { recursive: true });
     mkdirSync(join(fakeHome, ".config", "zed"), { recursive: true });
+    mkdirSync(join(fakeHome, ".hermes"), { recursive: true });
     writeFileSync(
       join(fakeHome, ".claude.json"),
       JSON.stringify({ mcpServers: { existing: { command: "echo" } } }, null, 2),
@@ -537,19 +539,23 @@ try {
     writeFileSync(join(fakeHome, ".gemini", "settings.json"), `{"theme":"dark"}\n`);
     writeFileSync(join(fakeHome, ".config", "opencode", "opencode.json"), `{"$schema":"https://opencode.ai/config.json"}\n`);
     writeFileSync(join(fakeHome, ".config", "zed", "settings.json"), `{"theme":"One Dark"}\n`);
+    writeFileSync(
+      join(fakeHome, ".hermes", "config.yaml"),
+      `model: claude-sonnet\n\nmcp_servers:\n  existing:\n    command: "echo"\n`,
+    );
 
     const beforeStatus = inspectLiveboardAgentConnections({
       serverUrl: liveboard.url,
       mcpUrl: liveboard.mcpUrl,
       homeDir: fakeHome,
     });
-    assert.equal(beforeStatus.agents.length, 13, "Should expose all 12 installable agents + Other");
+    assert.equal(beforeStatus.agents.length, 14, "Should expose all 13 installable agents + Other");
     assert.equal(beforeStatus.agents.filter((a) => a.connected).length, 0);
 
     const first = installLiveboardMcp({ agents: "auto", transport: "stdio", homeDir: fakeHome });
     const installedFirst = first.filter((r) => r.status === "installed");
     const skippedFirst = first.filter((r) => r.status === "skipped");
-    assert.equal(installedFirst.length, 8, `Expected 8 detected agents installed, got ${installedFirst.length}`);
+    assert.equal(installedFirst.length, 9, `Expected 9 detected agents installed, got ${installedFirst.length}`);
     assert.equal(skippedFirst.length, 4, `Expected 4 undetected agents skipped, got ${skippedFirst.length}`);
 
     const claudeCfg = JSON.parse(readFileSync(join(fakeHome, ".claude.json"), "utf8"));
@@ -572,10 +578,14 @@ try {
       mcpUrl: liveboard.mcpUrl,
       homeDir: fakeHome,
     });
-    for (const id of ["claude", "codex", "cursor", "opencode", "antigravity", "pi", "gemini", "zed"]) {
+    for (const id of ["claude", "codex", "cursor", "opencode", "antigravity", "pi", "gemini", "zed", "hermes"]) {
       const entry = afterStatus.agents.find((a) => a.id === id);
       assert.equal(entry?.connected, true, `Expected ${id} to report connected after install`);
     }
+
+    const hermesYaml = readFileSync(join(fakeHome, ".hermes", "config.yaml"), "utf8");
+    assert.ok(hermesYaml.includes("  existing:"), "Must preserve existing Hermes MCP servers");
+    assert.ok(hermesYaml.includes("  liveboard:"), "Must add liveboard under mcp_servers");
 
     // Re-running with http transport updates idempotently without duplicating sections
     const second = installLiveboardMcp({
@@ -584,10 +594,13 @@ try {
       httpUrl: "http://127.0.0.1:47910/mcp",
       homeDir: fakeHome,
     });
-    assert.equal(second.filter((r) => r.status === "updated").length, 8);
+    assert.equal(second.filter((r) => r.status === "updated").length, 9);
     const codexToml2 = readFileSync(join(fakeHome, ".codex", "config.toml"), "utf8");
     assert.equal(codexToml2.match(/\[mcp_servers\.liveboard\]/gu)?.length, 1);
     assert.ok(codexToml2.includes('url = "http://127.0.0.1:47910/mcp"'));
+    const hermesYaml2 = readFileSync(join(fakeHome, ".hermes", "config.yaml"), "utf8");
+    assert.equal(hermesYaml2.match(/^  liveboard:/gmu)?.length, 1);
+    assert.ok(hermesYaml2.includes('url: "http://127.0.0.1:47910/mcp"'));
   } finally {
     rmSync(fakeHome, { recursive: true, force: true });
   }

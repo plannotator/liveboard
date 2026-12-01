@@ -27,6 +27,7 @@ export const ALL_INSTALLABLE_AGENTS: readonly SupportedAgent[] = [
   "qwen",
   "zed",
   "kiro",
+  "hermes",
 ];
 
 export interface InstallMcpOptions {
@@ -57,8 +58,14 @@ function shellLine(words: readonly string[]): string {
   return words.map(shellWord).join(" ");
 }
 
+export function nodeTypeStripArgs(versions: NodeJS.ProcessVersions = process.versions): string[] {
+  if ("bun" in versions || "deno" in versions) return [];
+  const [major = 0, minor = 0] = (versions.node ?? "").split(".").map(Number);
+  return major === 22 && minor >= 6 && minor < 18 ? ["--experimental-strip-types"] : [];
+}
+
 function buildStdioSpec(cliPath: string, dataDir?: string): { command: string; args: string[] } {
-  const args = [cliPath, "mcp"];
+  const args = [...nodeTypeStripArgs(), cliPath, "mcp"];
   if (dataDir) args.push("--data-dir", resolve(dataDir));
   return { command: process.execPath, args };
 }
@@ -163,6 +170,107 @@ function upsertCodexToml(
   return existed ? "updated" : "installed";
 }
 
+function escapeYamlString(value: string): string {
+  return `"${value.replace(/\\/gu, "\\\\").replace(/"/gu, '\\"')}"`;
+}
+
+function hasHermesServer(configPath: string, serverName: string): boolean {
+  if (!existsSync(configPath)) return false;
+  const lines = readFileSync(configPath, "utf8").split(/\r?\n/u);
+  let inMcp = false;
+  for (const line of lines) {
+    if (/^mcp_servers\s*:/u.test(line)) {
+      inMcp = true;
+      continue;
+    }
+    if (inMcp && /^\S/u.test(line) && !/^\s*#/u.test(line)) {
+      inMcp = false;
+    }
+    if (inMcp && new RegExp(`^  ${serverName}\\s*:`, "u").test(line)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function upsertHermesYaml(
+  configPath: string,
+  serverName: string,
+  spec:
+    | { readonly kind: "stdio"; readonly command: string; readonly args: readonly string[] }
+    | { readonly kind: "http"; readonly url: string },
+  dryRun: boolean,
+): "installed" | "updated" {
+  const entryLines =
+    spec.kind === "stdio"
+      ? [
+          `  ${serverName}:`,
+          `    command: ${escapeYamlString(spec.command)}`,
+          `    args:`,
+          ...spec.args.map((a) => `      - ${escapeYamlString(a)}`),
+        ]
+      : [`  ${serverName}:`, `    url: ${escapeYamlString(spec.url)}`];
+
+  const raw = existsSync(configPath) ? readFileSync(configPath, "utf8") : "";
+  const lines: string[] = raw ? raw.split(/\r?\n/u) : [];
+  const mcpIdx = lines.findIndex((l: string) => /^mcp_servers\s*:/u.test(l));
+  let existed = false;
+  let nextLines: string[];
+
+  if (mcpIdx === -1) {
+    const trimmed = raw.trimEnd();
+    const block = ["mcp_servers:", ...entryLines].join("\n");
+    const next = trimmed ? `${trimmed}\n\n${block}\n` : `${block}\n`;
+    if (!dryRun) {
+      mkdirSync(dirname(configPath), { recursive: true });
+      writeFileSync(configPath, next, "utf8");
+    }
+    return "installed";
+  }
+
+  // Handle inline empty map `mcp_servers: {}` or `mcp_servers: null`
+  lines[mcpIdx] = "mcp_servers:";
+  let sectionEnd = mcpIdx + 1;
+  while (
+    sectionEnd < lines.length &&
+    (lines[sectionEnd]!.trim() === "" || /^\s+#/u.test(lines[sectionEnd]!) || /^\s+/u.test(lines[sectionEnd]!))
+  ) {
+    if (/^\S/u.test(lines[sectionEnd]!)) break;
+    sectionEnd += 1;
+  }
+
+  const entryRe = new RegExp(`^  ${serverName}\\s*:`, "u");
+  let entryStart = -1;
+  for (let i = mcpIdx + 1; i < sectionEnd; i += 1) {
+    if (entryRe.test(lines[i]!)) {
+      entryStart = i;
+      break;
+    }
+  }
+
+  if (entryStart !== -1) {
+    existed = true;
+    let entryEnd = entryStart + 1;
+    while (entryEnd < sectionEnd && !/^  [^\s#]/u.test(lines[entryEnd]!)) {
+      entryEnd += 1;
+    }
+    nextLines = [...lines.slice(0, entryStart), ...entryLines, ...lines.slice(entryEnd)];
+  } else {
+    let insertAt = sectionEnd;
+    while (insertAt > mcpIdx + 1 && lines[insertAt - 1]!.trim() === "") {
+      insertAt -= 1;
+    }
+    nextLines = [...lines.slice(0, insertAt), ...entryLines, ...lines.slice(insertAt)];
+  }
+
+  const next = `${nextLines.join("\n").replace(/\n{3,}/gu, "\n\n").trimEnd()}\n`;
+  if (!dryRun) {
+    mkdirSync(dirname(configPath), { recursive: true });
+    writeFileSync(configPath, next, "utf8");
+  }
+  return existed ? "updated" : "installed";
+}
+
 interface AgentTargetDef {
   readonly id: SupportedAgent;
   readonly label: string;
@@ -171,7 +279,7 @@ interface AgentTargetDef {
   readonly configPath: string;
   readonly extraConfigPath?: string;
   readonly containerKey: string;
-  readonly format: "json" | "toml" | "opencode" | "vscode" | "zed";
+  readonly format: "json" | "toml" | "yaml" | "opencode" | "vscode" | "zed";
   readonly note?: string;
 }
 
@@ -311,6 +419,16 @@ function getAgentTargets(home: string): readonly AgentTargetDef[] {
       format: "json",
       note: "Kiro picks up mcp.json changes without a restart.",
     },
+    {
+      id: "hermes",
+      label: "Hermes Agent",
+      description: "Add Liveboard to Hermes Agent's mcp_servers in ~/.hermes/config.yaml",
+      detectPaths: [join(home, ".hermes")],
+      configPath: join(home, ".hermes", "config.yaml"),
+      containerKey: "mcp_servers",
+      format: "yaml",
+      note: "Available in every new Hermes Agent session.",
+    },
   ];
 }
 
@@ -406,6 +524,11 @@ function buildManualSnippet(
           2,
         ),
       };
+    case "hermes":
+      return {
+        label: "Terminal command (Hermes Agent)",
+        snippet: `hermes mcp add ${SERVER_NAME} --command ${shellWord(stdio.command)} --args ${stdio.args.map(shellWord).join(" ")}\n# Or Streamable HTTP:\nhermes mcp add ${SERVER_NAME} --url ${httpUrl}`,
+      };
     default:
       return {
         label: target.configPath,
@@ -457,10 +580,12 @@ export function inspectLiveboardAgentConnections(opts: {
     const connected =
       t.format === "toml"
         ? hasCodexServer(t.configPath, SERVER_NAME)
-        : hasNestedKey(readJsonSafe(t.configPath), t.containerKey, SERVER_NAME) ||
-          (t.extraConfigPath
-            ? hasNestedKey(readJsonSafe(t.extraConfigPath), t.containerKey, SERVER_NAME)
-            : false);
+        : t.format === "yaml"
+          ? hasHermesServer(t.configPath, SERVER_NAME)
+          : hasNestedKey(readJsonSafe(t.configPath), t.containerKey, SERVER_NAME) ||
+            (t.extraConfigPath
+              ? hasNestedKey(readJsonSafe(t.extraConfigPath), t.containerKey, SERVER_NAME)
+              : false);
     const manual = buildManualSnippet(t, stdio, opts.mcpUrl);
     return {
       id: t.id,
@@ -528,6 +653,19 @@ export function installLiveboardMcp(options: InstallMcpOptions): InstallMcpResul
 
     if (target.format === "toml") {
       const status = upsertCodexToml(
+        target.configPath,
+        SERVER_NAME,
+        options.transport === "http"
+          ? { kind: "http", url: httpUrl }
+          : { kind: "stdio", command: stdio.command, args: stdio.args },
+        dryRun,
+      );
+      results.push({ agent: target.id, configPath: target.configPath, status });
+      continue;
+    }
+
+    if (target.format === "yaml") {
+      const status = upsertHermesYaml(
         target.configPath,
         SERVER_NAME,
         options.transport === "http"

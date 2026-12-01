@@ -187,6 +187,7 @@ export type AgentHarnessId =
   | "qwen"
   | "zed"
   | "kiro"
+  | "hermes"
   | "other";
 
 export interface AgentConnectionInfo {
